@@ -49,11 +49,13 @@ Hệ thống AI không chỉ dừng lại ở việc tra bảng dinh dưỡng t�
 - **Mục tiêu**: Phát hiện chính xác vị trí và đếm số lượng tô/dĩa/phần ăn trong bức ảnh (hỗ trợ cả ảnh 1 món và ảnh nhiều món/nhiều tô trên một bàn ăn).
 - **Kiến trúc**: YOLOv8 Nano hoặc Small Object Detection (`yolov8s.pt` / `yolov8n.pt`).
 - **Dữ liệu**: Tập ảnh `anh_nhieu_to` (370 ảnh) và `anh_tung_to` (140 ảnh) được gán nhãn bounding box (label `to_mon`).
-- **Lệnh huấn luyện YOLOv8**:
-  ```bash
-  yolo detect train data=dataset_detect_to.yaml model=yolov8n.pt epochs=80 imgsz=640 batch=16 name=detect_to_mon
+- **Lệnh huấn luyện & kiểm chứng tự động (khớp 100% nhãn với `main.py`)**:
+  ```powershell
+  cd ai-service
+  python train_yolo_models.py --task verify
+  python train_yolo_models.py --task detect --data dataset_detect_to.yaml --epochs 80 --batch 16
   ```
-- **Đầu ra**: Trọng số `best.pt` đổi tên thành `detect_to_mon.pt` lưu vào `ai-service/models/`.
+- **Đầu ra**: Script tự kiểm chứng trọng số và cập nhật `detect_to_mon.pt` vào `ai-service/models/`.
 
 ---
 
@@ -62,11 +64,12 @@ Hệ thống AI không chỉ dừng lại ở việc tra bảng dinh dưỡng t�
 - **Kiến trúc**: YOLOv8 Classification (`yolov8s-cls.pt` hoặc `yolov8n-cls.pt`).
 - **30 nhãn món ăn**:
   `banh_beo`, `banh_bot_loc`, `banh_can`, `banh_canh`, `banh_chung`, `banh_cuon`, `banh_duc`, `banh_gio`, `banh_khot`, `banh_mi`, `banh_pia`, `banh_tet`, `banh_trang_nuong`, `banh_xeo`, `bun_bo_hue`, `bun_dau_mam_tom`, `bun_mam`, `bun_rieu`, `bun_thit_nuong`, `ca_kho_to`, `canh_chua`, `cao_lau`, `chao_long`, `com_tam`, `goi_cuon`, `hu_tieu`, `mi_quang`, `nem_chua`, `pho`, `xoi_xeo`.
-- **Lệnh huấn luyện**:
-  ```bash
-  yolo classify train data=dataset_30_foods model=yolov8s-cls.pt epochs=60 imgsz=224 batch=32 name=food_cls
+- **Lệnh huấn luyện (có kiểm chứng đủ 30 lớp trước và sau khi train)**:
+  ```powershell
+  cd ai-service
+  python train_yolo_models.py --task classify --data dataset_30_foods --epochs 60 --batch 32
   ```
-- **Đầu ra**: Trọng số `best.pt` đổi tên thành `food_cls.pt` lưu vào `ai-service/models/`.
+- **Đầu ra**: Trọng số được xác thực 30 nhãn khớp 100% với `portion_classes.json` & `nutrition_v2.csv`, tự động lưu thành `food_cls.pt` trong `ai-service/models/`.
 
 ---
 
@@ -76,14 +79,18 @@ Hệ thống AI không chỉ dừng lại ở việc tra bảng dinh dưỡng t�
   từ đó:
   $$\text{gram thực tế} = k \times \text{khẩu phần chuẩn}$$
 - **Kiến trúc (PortionNet)**:
-  - **Backbone**: `EfficientNet-B0` (1280 đặc trưng thị giác của tô sau khi được cắt vuông chiếm ~60% khung).
-  - **Class Embedding**: `nn.Embedding(30, 16)` (vector nhúng 16 chiều đại diện cho đặc tính của món).
-  - **Regression Head**: `Linear(1296, 128) -> ReLU -> Dropout(0.3) -> Linear(128, 1)` dự đoán $\log(k)$ hoặc $k$.
+  - **Backbone**: `EfficientNet-B0` (1280 đặc trưng thị giác của tô sau khi được Mô hình 1 cắt vuông bằng `crop_bowl(fill=0.6)` chiếm ~60% khung hình — đồng nhất 100% giữa bước train và bước suy luận thực tế).
+  - **Class Embedding**: `nn.Embedding(30, 16)` (vector nhúng 16 chiều đại diện cho đặc tính khối lượng riêng của từng món).
+  - **Regression Head**: `Linear(1296, 128) -> ReLU -> Dropout(0.3) -> Linear(128, 1)` dự đoán $\log(k)$ với hàm mất mát `SmoothL1Loss`, Gradient Clipping và chia tập Train/Val theo tầng (`Stratified Split`).
 - **Tập dữ liệu**: `anh_tung_to/` kết hợp bảng cân thực nghiệm `can_to.csv` (`meal_id, gram_thuc`).
-- **Chạy script huấn luyện**:
+- **Chạy kiểm thử dry-run & huấn luyện**:
   ```powershell
-  cd d:\Download\ki1_nam4\dacn2\smartfood\ai-service
-  .\venv\Scripts\python.exe train_portion.py --epochs 35 --batch-size 16
+  cd ai-service
+  # 1. Kiểm thử toàn bộ pipeline train 100% không lỗi:
+  python train_portion.py --dry-run --epochs 3
+
+  # 2. Huấn luyện chính thức trên dữ liệu thực nghiệm:
+  python train_portion.py --data-dir ./data/vn_food --epochs 35 --batch-size 16
   ```
 - **Đầu ra**:
   - `portion_best.pt`: File trọng số mô hình tốt nhất (Val MAE thấp nhất).

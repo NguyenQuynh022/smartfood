@@ -44,13 +44,11 @@ export type PredictionResponse = {
   } | null;
 };
 
-export type SaveMealInput = {
+export type SaveMealItemInput = {
   foodId?: string;
   foodName: string;
   portionLabel: string;
   portionGrams: number;
-  mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack';
-  predictionId?: string;
   predictedClass?: string;
   imageUrl?: string;
   nutrition: {
@@ -60,6 +58,25 @@ export type SaveMealInput = {
     fat: number;
     fiber?: number;
   };
+};
+
+export type SaveMealInput = {
+  foodId?: string;
+  foodName?: string;
+  portionLabel?: string;
+  portionGrams?: number;
+  mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack';
+  predictionId?: string;
+  predictedClass?: string;
+  imageUrl?: string;
+  nutrition?: {
+    kcal: number;
+    protein: number;
+    carb: number;
+    fat: number;
+    fiber?: number;
+  };
+  items?: SaveMealItemInput[];
 };
 
 export type SubmitFeedbackInput = {

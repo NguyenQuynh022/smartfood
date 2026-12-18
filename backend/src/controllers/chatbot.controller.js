@@ -5,16 +5,120 @@ import {
   getWeeklyMeals,
 } from '../services/chatbotContext.service.js';
 import ChatMessage from '../models/ChatMessage.js';
-
-const FALLBACK =
-  'Chatbot hiện chưa sẵn sàng. Bạn xem mục thống kê dinh dưỡng trong ứng dụng hoặc thử lại sau ít phút nhé.';
+import Food from '../models/Food.js';
 
 function removeAccents(str) {
   return String(str || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
     .toLowerCase()
     .trim();
+}
+
+// Trợ lý dự phòng nội bộ dựa trên CSDL dinh dưỡng & hồ sơ thật của người dùng khi server Colab/ngrok tạm ngắt
+async function buildLocalSmartFallback(question, user, meals) {
+  const normQ = removeAccents(question);
+  const allFoods = await Food.find({ isActive: { $ne: false } })
+    .select('name classId nutritionPer100g servingSizes mealTime ingredients')
+    .lean();
+
+  const matchedFoods = allFoods.filter((f) => {
+    const fn = removeAccents(f.name);
+    return fn && normQ.includes(fn);
+  });
+
+  const targetKcal = user?.targets?.kcal || 1500;
+  const eatenKcal = (meals || []).reduce((acc, m) => acc + (Number(m.kcal) || 0), 0);
+  const remainKcal = Math.max(targetKcal - eatenKcal, 0);
+
+  // 1) So sánh hoặc tra cứu thông tin dinh dưỡng món ăn cụ thể có trong câu hỏi
+  if (matchedFoods.length >= 2) {
+    const lines = matchedFoods.slice(0, 3).map((f) => {
+      const std = f.servingSizes?.find((s) => s.isDefault)?.grams || 400;
+      const factor = std / 100;
+      const kcal = Math.round((f.nutritionPer100g?.kcal || 0) * factor);
+      const pro = Number(((f.nutritionPer100g?.protein || 0) * factor).toFixed(1));
+      const carb = Number(((f.nutritionPer100g?.carb || 0) * factor).toFixed(1));
+      const fat = Number(((f.nutritionPer100g?.fat || 0) * factor).toFixed(1));
+      return `• ${f.name} (1 phần chuẩn ${std}g): ~${kcal} kcal | Đạm: ${pro}g | Carb: ${carb}g | Béo: ${fat}g`;
+    });
+    const lowest = [...matchedFoods].sort((a, b) => {
+      const sa = a.servingSizes?.find((s) => s.isDefault)?.grams || 400;
+      const sb = b.servingSizes?.find((s) => s.isDefault)?.grams || 400;
+      return (a.nutritionPer100g?.kcal || 0) * sa - (b.nutritionPer100g?.kcal || 0) * sb;
+    })[0];
+
+    return (
+      `Dựa trên Bảng thành phần dinh dưỡng chuẩn của SmartFood:\n` +
+      `${lines.join('\n')}\n\n` +
+      `💡 Nhận xét: Nếu bạn muốn kiểm soát năng lượng (hôm nay còn ${remainKcal.toLocaleString('vi-VN')} kcal), "${lowest.name}" là lựa chọn nhẹ calo hơn.`
+    );
+  }
+
+  if (matchedFoods.length === 1) {
+    const f = matchedFoods[0];
+    const std = f.servingSizes?.find((s) => s.isDefault)?.grams || 400;
+    const factor = std / 100;
+    const kcal = Math.round((f.nutritionPer100g?.kcal || 0) * factor);
+    const pro = Number(((f.nutritionPer100g?.protein || 0) * factor).toFixed(1));
+    const carb = Number(((f.nutritionPer100g?.carb || 0) * factor).toFixed(1));
+    const fat = Number(((f.nutritionPer100g?.fat || 0) * factor).toFixed(1));
+
+    return (
+      `Thông tin dinh dưỡng của món ${f.name} (khẩu phần chuẩn ${std}g):\n` +
+      `• Năng lượng: ~${kcal} kcal (${Math.round(f.nutritionPer100g?.kcal || 0)} kcal/100g)\n` +
+      `• Chất đạm (Protein): ${pro}g\n` +
+      `• Tinh bột (Carb): ${carb}g\n` +
+      `• Chất béo (Fat): ${fat}g\n` +
+      (f.mealTime ? `• Thời điểm phù hợp: ${f.mealTime}\n` : '') +
+      `\n📊 Hôm nay bạn đã nạp ${eatenKcal.toLocaleString('vi-VN')}/${targetKcal.toLocaleString('vi-VN')} kcal (còn lại ${remainKcal.toLocaleString('vi-VN')} kcal).`
+    );
+  }
+
+  // 2) Hỏi hôm nay còn ăn được bao nhiêu calo / gợi ý món ăn
+  if (
+    normQ.includes('con an duoc') ||
+    normQ.includes('con bao nhieu') ||
+    normQ.includes('hom nay') ||
+    normQ.includes('goi y') ||
+    normQ.includes('thuc don') ||
+    normQ.includes('giam can')
+  ) {
+    const suggestions = allFoods
+      .map((f) => {
+        const std = f.servingSizes?.find((s) => s.isDefault)?.grams || 300;
+        return {
+          name: f.name,
+          grams: std,
+          kcal: Math.round(((f.nutritionPer100g?.kcal || 100) * std) / 100),
+          protein: Number((((f.nutritionPer100g?.protein || 0) * std) / 100).toFixed(1)),
+        };
+      })
+      .filter((x) => x.kcal > 0 && x.kcal <= Math.max(remainKcal, 380))
+      .sort((a, b) => b.protein - a.protein)
+      .slice(0, 3);
+
+    const sugText =
+      suggestions.length > 0
+        ? suggestions.map((s) => `• ${s.name} (${s.grams}g): ~${s.kcal} kcal, ${s.protein}g đạm`).join('\n')
+        : '• Canh chua (350g): ~150 kcal, 14g đạm\n• Gỏi cuốn (160g): ~180 kcal, 10g đạm';
+
+    return (
+      `📊 Tình hình dinh dưỡng hôm nay của bạn:\n` +
+      `• Mục tiêu: ${targetKcal.toLocaleString('vi-VN')} kcal/ngày\n` +
+      `• Đã nạp: ${eatenKcal.toLocaleString('vi-VN')} kcal (${meals.length} bữa)\n` +
+      `• Còn lại: ${remainKcal.toLocaleString('vi-VN')} kcal\n\n` +
+      `🥗 Gợi ý món ăn phù hợp từ thư viện SmartFood:\n${sugText}`
+    );
+  }
+
+  return (
+    `Trợ lý LLM nâng cao (Colab) hiện đang tạm nghỉ, nhưng mình vẫn tra cứu được dữ liệu trực tiếp từ SmartFood cho bạn:\n` +
+    `• Hôm nay bạn đã nạp ${eatenKcal.toLocaleString('vi-VN')}/${targetKcal.toLocaleString('vi-VN')} kcal (còn ${remainKcal.toLocaleString('vi-VN')} kcal).\n` +
+    `• Bạn có thể hỏi tên bất kỳ món ăn Việt Nam nào (VD: "Phở bao nhiêu kcal?", "So sánh bún bò và hủ tiếu", "Hôm nay tôi còn ăn được bao nhiêu?") để mình tra cứu ngay nhé!`
+  );
 }
 
 // Bữa vừa chụp nhưng chưa lưu: do app gửi lên, kiểm tra kỹ trước khi chuyển tiếp.
@@ -230,7 +334,31 @@ export async function chat(req, res) {
   } catch (err) {
     console.error('[chatbot]', err.message);
     if (err instanceof ChatbotUnavailableError) {
-      return res.status(503).json({ answer: FALLBACK, error: 'chatbot_unavailable', detail: err.message });
+      try {
+        const userId = req.user?.id || req.user?._id;
+        const { user, meals } = await buildChatInput(userId);
+        const smartAnswer = await buildLocalSmartFallback(question, user, meals);
+        if (userId) {
+          await Promise.allSettled([
+            ChatMessage.create({ userId, role: 'user', content: question }),
+            ChatMessage.create({ userId, role: 'assistant', content: smartAnswer }),
+          ]);
+        }
+        return res.json({
+          answer: smartAnswer,
+          warnings: [],
+          profileUsed: Boolean(user),
+          mealsCount: meals.length,
+          fallbackMode: 'local_nutrition_db',
+        });
+      } catch (fbErr) {
+        console.error('[chatbot-fallback]', fbErr.message);
+      }
+      return res.status(503).json({
+        answer: 'Chatbot hiện chưa sẵn sàng. Vui lòng thử lại sau ít phút nhé.',
+        error: 'chatbot_unavailable',
+        detail: err.message,
+      });
     }
     return res.status(500).json({ message: 'Lỗi máy chủ nội bộ', detail: err.message });
   }

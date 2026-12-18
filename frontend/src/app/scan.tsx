@@ -51,6 +51,9 @@ export default function ScanScreen() {
   const [candidates, setCandidates] = useState<PredictionCandidate[]>([]);
   const [selectedCandidateIndex, setSelectedCandidateIndex] = useState(0);
   const [selectedPortion, setSelectedPortion] = useState<PortionOption | null>(null);
+  const [bowlSelections, setBowlSelections] = useState<
+    Record<number, { candidateIdx: number; portion: PortionOption | null; customCandidates?: PredictionCandidate[] }>
+  >({});
   const [mealType, setMealType] = useState<'breakfast' | 'lunch' | 'dinner' | 'snack'>('lunch');
 
   // Search/pick other dish modal
@@ -172,11 +175,21 @@ export default function ScanScreen() {
       setFeedbackFood(null);
 
       const topMap: Record<number, { classId: string; name: string }> = {};
+      const initSelections: Record<number, { candidateIdx: number; portion: PortionOption | null }> = {};
       items.forEach((it, idx) => {
         const top = it.candidates?.[0];
-        if (top) topMap[idx] = { classId: top.classId, name: top.name };
+        if (top) {
+          topMap[idx] = { classId: top.classId, name: top.name };
+          const defP =
+            top.portions?.find((p) => p.isDefault) ||
+            top.portions?.[1] ||
+            top.portions?.[0] ||
+            null;
+          initSelections[idx] = { candidateIdx: 0, portion: defP };
+        }
       });
       setAiTopByBowl(topMap);
+      setBowlSelections(initSelections);
 
       const firstItemCandidates = items[0]?.candidates || res.candidates || [];
       setCandidates(firstItemCandidates);
@@ -201,15 +214,29 @@ export default function ScanScreen() {
   };
 
   const handleSelectItem = (itemIdx: number) => {
+    // Lưu lại lựa chọn của tô hiện tại trước khi chuyển tab
+    setBowlSelections((prev) => ({
+      ...prev,
+      [selectedItemIndex]: {
+        candidateIdx: selectedCandidateIndex,
+        portion: selectedPortion,
+        customCandidates: candidates,
+      },
+    }));
+
     setSelectedItemIndex(itemIdx);
+    const saved = bowlSelections[itemIdx];
     const item = predictionItems[itemIdx];
-    if (item && item.candidates.length > 0) {
-      setCandidates(item.candidates);
-      setSelectedCandidateIndex(0);
+    const list = saved?.customCandidates || item?.candidates || [];
+    if (list.length > 0) {
+      const cIdx = saved && saved.candidateIdx < list.length ? saved.candidateIdx : 0;
+      setCandidates(list);
+      setSelectedCandidateIndex(cIdx);
       const defaultPortion =
-        item.candidates[0].portions.find((p) => p.isDefault) ||
-        item.candidates[0].portions[1] ||
-        item.candidates[0].portions[0] ||
+        saved?.portion ||
+        list[cIdx]?.portions.find((p) => p.isDefault) ||
+        list[cIdx]?.portions[1] ||
+        list[cIdx]?.portions[0] ||
         null;
       setSelectedPortion(defaultPortion);
     }
@@ -225,6 +252,10 @@ export default function ScanScreen() {
         candidate.portions[0] ||
         null;
       setSelectedPortion(p);
+      setBowlSelections((prev) => ({
+        ...prev,
+        [selectedItemIndex]: { candidateIdx: idx, portion: p, customCandidates: candidates },
+      }));
     }
   };
 
@@ -269,9 +300,18 @@ export default function ScanScreen() {
       ],
     };
 
-    setCandidates([newCandidate, ...candidates]);
+    const nextCandidates = [newCandidate, ...candidates];
+    setCandidates(nextCandidates);
     setSelectedCandidateIndex(0);
     setSelectedPortion(newCandidate.portions[1]);
+    setBowlSelections((prev) => ({
+      ...prev,
+      [selectedItemIndex]: {
+        candidateIdx: 0,
+        portion: newCandidate.portions[1],
+        customCandidates: nextCandidates,
+      },
+    }));
     setShowSearchModal(false);
   };
 
@@ -322,7 +362,7 @@ export default function ScanScreen() {
     }
   };
 
-  const handleSaveMeal = async () => {
+  const saveMealItems = async (saveAllBowls: boolean) => {
     const currentCandidate = candidates[selectedCandidateIndex];
     if (!currentCandidate || !selectedPortion) {
       Alert.alert('Lỗi', 'Chưa chọn món ăn hoặc khẩu phần');
@@ -331,33 +371,89 @@ export default function ScanScreen() {
 
     setSaving(true);
     try {
-      const aiTop = aiTopByBowl[selectedItemIndex];
-      await mealService.saveMeal({
-        foodId: currentCandidate.foodId,
-        foodName: currentCandidate.name,
-        portionLabel: `${selectedPortion.label} ${selectedPortion.grams}g`,
-        portionGrams: selectedPortion.grams,
-        mealType,
-        predictionId: predictionId || undefined,
-        predictedClass: aiTop?.classId || undefined,
-        imageUrl: imageUri || undefined,
-        nutrition: {
-          kcal: selectedPortion.kcal,
-          protein: selectedPortion.protein,
-          carb: selectedPortion.carb,
-          fat: selectedPortion.fat,
+      const mergedSelections = {
+        ...bowlSelections,
+        [selectedItemIndex]: {
+          candidateIdx: selectedCandidateIndex,
+          portion: selectedPortion,
+          customCandidates: candidates,
         },
-      });
+      };
 
-      Alert.alert('Thành công', 'Đã lưu bữa ăn vào nhật ký hôm nay!', [
-        { text: 'Về trang chủ', onPress: () => router.replace('/') },
-      ]);
+      if (saveAllBowls && predictionItems.length > 1) {
+        const itemsPayload = predictionItems
+          .map((it, idx) => {
+            const sel = mergedSelections[idx];
+            const list = sel?.customCandidates || it.candidates || [];
+            const cand = list[sel?.candidateIdx ?? 0] || list[0];
+            const port =
+              sel?.portion ||
+              cand?.portions?.find((p) => p.isDefault) ||
+              cand?.portions?.[1] ||
+              cand?.portions?.[0];
+            if (!cand || !port) return null;
+            return {
+              foodId: cand.foodId,
+              foodName: cand.name,
+              portionLabel: `${port.label} ${port.grams}g`,
+              portionGrams: port.grams,
+              predictedClass: aiTopByBowl[idx]?.classId || undefined,
+              imageUrl: imageUri || undefined,
+              nutrition: {
+                kcal: port.kcal,
+                protein: port.protein,
+                carb: port.carb,
+                fat: port.fat,
+                fiber: port.fiber,
+              },
+            };
+          })
+          .filter(Boolean) as any[];
+
+        await mealService.saveMeal({
+          mealType,
+          predictionId: predictionId || undefined,
+          imageUrl: imageUri || undefined,
+          items: itemsPayload,
+        });
+
+        Alert.alert(
+          'Thành công',
+          `Đã lưu trọn bộ ${itemsPayload.length} phần ăn vào nhật ký hôm nay!`,
+          [{ text: 'Về trang chủ', onPress: () => router.replace('/') }]
+        );
+      } else {
+        const aiTop = aiTopByBowl[selectedItemIndex];
+        await mealService.saveMeal({
+          foodId: currentCandidate.foodId,
+          foodName: currentCandidate.name,
+          portionLabel: `${selectedPortion.label} ${selectedPortion.grams}g`,
+          portionGrams: selectedPortion.grams,
+          mealType,
+          predictionId: predictionId || undefined,
+          predictedClass: aiTop?.classId || undefined,
+          imageUrl: imageUri || undefined,
+          nutrition: {
+            kcal: selectedPortion.kcal,
+            protein: selectedPortion.protein,
+            carb: selectedPortion.carb,
+            fat: selectedPortion.fat,
+            fiber: selectedPortion.fiber,
+          },
+        });
+
+        Alert.alert('Thành công', 'Đã lưu bữa ăn vào nhật ký hôm nay!', [
+          { text: 'Về trang chủ', onPress: () => router.replace('/') },
+        ]);
+      }
     } catch (err: any) {
       Alert.alert('Lỗi lưu bữa ăn', err.response?.data?.message || err.message);
     } finally {
       setSaving(false);
     }
   };
+
+  const handleSaveMeal = () => saveMealItems(false);
 
   const currentCandidate = candidates[selectedCandidateIndex];
 
@@ -532,7 +628,17 @@ export default function ScanScreen() {
                   <TouchableOpacity
                     key={idx}
                     style={[s.portionPill, isSelected && s.portionPillActive]}
-                    onPress={() => setSelectedPortion(p)}
+                    onPress={() => {
+                      setSelectedPortion(p);
+                      setBowlSelections((prev) => ({
+                        ...prev,
+                        [selectedItemIndex]: {
+                          candidateIdx: selectedCandidateIndex,
+                          portion: p,
+                          customCandidates: candidates,
+                        },
+                      }));
+                    }}
                     activeOpacity={0.8}
                   >
                     <View style={{ alignItems: 'center' }}>
@@ -622,16 +728,54 @@ export default function ScanScreen() {
           </View>
 
           {/* Save to Log Button */}
+          {predictionItems.length > 1 && (
+            <TouchableOpacity
+              style={[
+                s.saveMealBtn,
+                { marginBottom: 10, backgroundColor: '#15803D' },
+                saving && s.saveMealBtnDisabled,
+              ]}
+              onPress={() => saveMealItems(true)}
+              disabled={saving}
+              activeOpacity={0.85}
+            >
+              {saving ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <Text style={s.saveMealBtnText}>
+                  Lưu tất cả {predictionItems.length} tô vào nhật ký
+                </Text>
+              )}
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity
-            style={[s.saveMealBtn, saving && s.saveMealBtnDisabled]}
+            style={[
+              s.saveMealBtn,
+              predictionItems.length > 1 && {
+                backgroundColor: '#FFFFFF',
+                borderWidth: 1.5,
+                borderColor: '#1E5338',
+              },
+              saving && s.saveMealBtnDisabled,
+            ]}
             onPress={handleSaveMeal}
             disabled={saving}
             activeOpacity={0.85}
           >
             {saving ? (
-              <ActivityIndicator color="#FFFFFF" />
+              <ActivityIndicator color={predictionItems.length > 1 ? '#1E5338' : '#FFFFFF'} />
             ) : (
-              <Text style={s.saveMealBtnText}>Lưu vào nhật ký</Text>
+              <Text
+                style={[
+                  s.saveMealBtnText,
+                  predictionItems.length > 1 && { color: '#1E5338' },
+                ]}
+              >
+                {predictionItems.length > 1
+                  ? `Chỉ lưu Tô #${predictionItems[selectedItemIndex]?.index || selectedItemIndex + 1}`
+                  : 'Lưu vào nhật ký'}
+              </Text>
             )}
           </TouchableOpacity>
         </ScrollView>
@@ -1145,8 +1289,9 @@ const s = StyleSheet.create({
     color: '#374151',
     marginBottom: 8,
   },
-  bowlTabs: {
+            bowlTabs: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   bowlTabPill: {

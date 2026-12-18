@@ -6,11 +6,17 @@ export const predict = asyncHandler(async (req, res) => {
   if (!req.file) {
     throw new AppError(400, 'Vui lòng tải lên file ảnh');
   }
+  const sameDish =
+    req.query?.same_dish === 'true' ||
+    req.query?.sameDish === 'true' ||
+    req.body?.same_dish === 'true' ||
+    req.body?.sameDish === 'true';
   const result = await mealService.predictMealImage(
     req.user.id,
     req.file.buffer,
     req.file.mimetype,
-    req.file.originalname
+    req.file.originalname,
+    sameDish
   );
   res.json(result);
 });

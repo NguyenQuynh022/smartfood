@@ -67,11 +67,11 @@ export async function ensureFoodsSeeded() {
       source: 'system',
       imageUrl: resolveDefaultFoodImage(classId, name),
       nutritionPer100g: {
-        kcal: kcalPer100g,
-        protein: Number(((proteinG / standardGrams) * 100).toFixed(1)),
-        carb: Number(((carbG / standardGrams) * 100).toFixed(1)),
-        fat: Number(((fatG / standardGrams) * 100).toFixed(1)),
-        fiber: fiberG,
+        kcal: Number(((kcal / standardGrams) * 100).toFixed(2)) || kcalPer100g,
+        protein: Number(((proteinG / standardGrams) * 100).toFixed(2)),
+        carb: Number(((carbG / standardGrams) * 100).toFixed(2)),
+        fat: Number(((fatG / standardGrams) * 100).toFixed(2)),
+        fiber: Number(((fiberG / standardGrams) * 100).toFixed(2)),
       },
       servingSizes: [
         { label: `Nhỏ ${smallGrams}g`, grams: smallGrams, isDefault: false },
@@ -93,77 +93,94 @@ export async function ensureFoodsSeeded() {
 
 export function calculateNutritionForGrams(food, grams) {
   const factor = grams / 100;
-  const n = food.nutritionPer100g || { kcal: 100, protein: 5, carb: 15, fat: 3 };
+  const n = food.nutritionPer100g || { kcal: 100, protein: 5, carb: 15, fat: 3, fiber: 0.5 };
   return {
     kcal: Math.round(n.kcal * factor),
-    protein: Math.round((n.protein || 0) * factor),
-    carb: Math.round((n.carb || 0) * factor),
-    fat: Math.round((n.fat || 0) * factor),
+    protein: Number(((n.protein || 0) * factor).toFixed(1)),
+    carb: Number(((n.carb || 0) * factor).toFixed(1)),
+    fat: Number(((n.fat || 0) * factor).toFixed(1)),
     fiber: Number(((n.fiber || 0) * factor).toFixed(1)),
   };
 }
 
-export async function predictMealImage(userId, fileBuffer, mimeType = 'image/jpeg', fileName = 'upload.jpg') {
+export async function predictMealImage(
+  userId,
+  fileBuffer,
+  mimeType = 'image/jpeg',
+  fileName = 'upload.jpg',
+  sameDish = false
+) {
   await ensureFoodsSeeded();
   const allFoods = await Food.find({ isActive: { $ne: false } }).lean();
-  const foodMap = new Map(allFoods.map((f) => [f.classId, f]));
+  // Ánh xạ đồng thời cả classId và aiClassId để Admin đổi tên/quản lý món vẫn luôn khớp 100% với 30 lớp AI
+  const foodMap = new Map();
+  for (const f of allFoods) {
+    if (f.classId) foodMap.set(f.classId, f);
+    if (f.aiClassId) foodMap.set(f.aiClassId, f);
+  }
 
   let aiResult = null;
+  let aiOnline = false;
   const startTime = Date.now();
+  const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 25000);
 
   try {
     const formData = new FormData();
     const blob = new Blob([fileBuffer], { type: mimeType });
     formData.append('file', blob, fileName);
 
-    const aiRes = await fetch(`${env.aiUrl}/analyze`, {
+    const query = sameDish ? '?same_dish=true' : '';
+    const aiRes = await fetch(`${env.aiUrl.replace(/\/+$/, '')}/analyze${query}`, {
       method: 'POST',
       body: formData,
+      signal: AbortSignal.timeout(AI_TIMEOUT_MS),
     });
 
     if (aiRes.ok) {
       aiResult = await aiRes.json();
+      aiOnline = true;
     } else {
-      console.warn('AI Service responded with status:', aiRes.status);
+      const errText = await aiRes.text().catch(() => '');
+      console.warn(`AI Service responded with HTTP ${aiRes.status}:`, errText.slice(0, 200));
     }
   } catch (err) {
-    console.warn('Không kết nối được tới AI Service, sử dụng dự đoán mẫu:', err.message);
+    console.warn('Không kết nối được tới AI Service (Port 8000):', err.message);
   }
 
-  const inferenceMs = aiResult?.inferenceMs || Date.now() - startTime;
+  if (!aiOnline || !aiResult) {
+    throw new AppError(
+      503,
+      'Dịch vụ nhận diện AI (3 Models • Port 8000) hiện chưa khởi động hoặc đang bận. Vui lòng bật AI Service và thử lại.'
+    );
+  }
+
+  const inferenceMs = aiResult?.inferenceMs ?? (Date.now() - startTime);
   const bowlCount = aiResult?.count !== undefined ? aiResult.count : (aiResult?.items?.length || 1);
   const detected = Boolean(aiResult?.detected);
 
   // Xử lý từng phần ăn / tô phát hiện bởi Model 1 (detect_to_mon.pt)
-  const aiItems = aiResult?.items?.length > 0 ? aiResult.items : [{ index: 1, candidates: [] }];
+  const aiItems = Array.isArray(aiResult.items) ? aiResult.items : [];
   const formattedItems = [];
 
   for (const it of aiItems) {
-    let rawCands = it.candidates || [];
-    if (rawCands.length === 0) {
-      // Fallback nếu AI Service chưa bật hoặc ảnh mờ
-      rawCands = [
-        { classId: 'bun_bo_hue', confidence: 0.92, k: 0.94, method: 'ai' },
-        { classId: 'bun_rieu', confidence: 0.05, k: 1.0, method: 'standard' },
-        { classId: 'hu_tieu', confidence: 0.02, k: 1.0, method: 'standard' },
-      ];
-    }
-
+    const rawCands = Array.isArray(it.candidates) ? it.candidates : [];
     const candsList = [];
+
     for (const c of rawCands) {
       const food = foodMap.get(c.classId);
       if (!food) continue;
 
-      const k = c.k || 1.0;
-      const stdGrams = food.servingSizes?.find((s) => s.isDefault)?.grams || 550;
-      // Khẩu phần ước lượng trực tiếp từ Model 3 (PortionNet)
-      const aiGrams = c.grams || Math.round(stdGrams * k);
-      const smallGrams = Math.round(stdGrams * 0.75);
-      const largeGrams = Math.round(stdGrams * 1.25);
+      const k = Number.isFinite(Number(c.k)) && Number(c.k) > 0 ? Number(c.k) : 1.0;
+      const stdGrams = food.servingSizes?.find((s) => s.isDefault)?.grams || 500;
+      // Khẩu phần ước lượng trực tiếp từ Model 3 (PortionNet) nhân với khẩu phần chuẩn trong DB
+      const aiGrams = c.grams ? Math.round(Number(c.grams)) : Math.max(1, Math.round(stdGrams * k));
+      const smallGrams = Math.max(1, Math.round(stdGrams * 0.75));
+      const largeGrams = Math.max(1, Math.round(stdGrams * 1.25));
 
-      const aiNutrition = c.nutrition || calculateNutritionForGrams(food, aiGrams);
+      // Tính toán đồng bộ theo dữ liệu dinh dưỡng mới nhất của món ăn trong MongoDB
+      const aiNutrition = calculateNutritionForGrams(food, aiGrams);
 
-      const portions = c.portionOptions || [
+      const portions = [
         {
           label: 'Nhỏ',
           grams: smallGrams,
@@ -175,7 +192,7 @@ export async function predictMealImage(userId, fileBuffer, mimeType = 'image/jpe
         {
           label: 'Vừa',
           grams: aiGrams,
-          kValue: k,
+          kValue: Number(k.toFixed(3)),
           isDefault: true,
           isAiEstimated: c.method === 'ai',
           ...aiNutrition,
@@ -192,28 +209,51 @@ export async function predictMealImage(userId, fileBuffer, mimeType = 'image/jpe
 
       candsList.push({
         foodId: food._id,
-        classId: food.classId,
+        classId: food.aiClassId || food.classId,
         name: food.name,
-        confidence: Math.round(c.confidence * 100),
-        kValue: k,
+        confidence: Math.round((Number(c.confidence) <= 1 ? Number(c.confidence) * 100 : Number(c.confidence))),
+        kValue: Number(k.toFixed(3)),
         aiEstimatedGrams: aiGrams,
         aiMethod: c.method || 'standard',
+        isCalibrated: Boolean(c.isCalibrated),
         portions,
       });
     }
 
     if (candsList.length > 0) {
       formattedItems.push({
-        index: it.index || formattedItems.length + 1,
+        index: formattedItems.length + 1,
         box: it.box || null,
         candidates: candsList,
       });
     }
   }
 
+  if (formattedItems.length === 0) {
+    throw new AppError(422, 'Không nhận diện được món ăn phù hợp từ bức ảnh này. Vui lòng chụp rõ món ăn hơn.');
+  }
+
+  // Tính tổng toàn bộ các tô/phần ăn trong ảnh theo ứng viên Top-1 của từng phần
+  const computedTotal = formattedItems.reduce(
+    (acc, item) => {
+      const top = item.candidates[0];
+      const defPortion = top?.portions?.find((p) => p.isDefault) || top?.portions?.[1] || top?.portions?.[0];
+      if (defPortion) {
+        acc.grams += defPortion.grams || 0;
+        acc.kcal += defPortion.kcal || 0;
+        acc.protein = Number((acc.protein + (defPortion.protein || 0)).toFixed(1));
+        acc.carb = Number((acc.carb + (defPortion.carb || 0)).toFixed(1));
+        acc.fat = Number((acc.fat + (defPortion.fat || 0)).toFixed(1));
+        acc.fiber = Number((acc.fiber + (defPortion.fiber || 0)).toFixed(1));
+      }
+      return acc;
+    },
+    { grams: 0, kcal: 0, protein: 0, carb: 0, fat: 0, fiber: 0 }
+  );
+
   const primaryCandidates = formattedItems[0]?.candidates || [];
 
-  // Lưu AiPrediction vào MongoDB với thông tin cả 3 models
+  // Lưu AiPrediction vào MongoDB với thông tin đầy đủ của cả 3 models
   const prediction = await AiPrediction.create({
     userId,
     modelVersion: 'YOLOv8-Detector(Model 1) + FoodCls-30(Model 2) + PortionNet-EffB0(Model 3)',
@@ -226,7 +266,7 @@ export async function predictMealImage(userId, fileBuffer, mimeType = 'image/jpe
       grams: c.aiEstimatedGrams,
     })),
     inferenceMs,
-    rawAiData: aiResult || null,
+    rawAiData: aiResult,
     status: 'pending',
   });
 
@@ -237,34 +277,17 @@ export async function predictMealImage(userId, fileBuffer, mimeType = 'image/jpe
     detected,
     items: formattedItems,
     candidates: primaryCandidates,
-    total: aiResult?.total || null,
+    total: computedTotal,
   };
 }
 
 export async function saveMeal(userId, mealData) {
   const {
-    foodId,
-    foodName,
-    portionLabel,
-    portionGrams,
     mealType = 'lunch',
     predictionId,
-    predictedClass,
     imageUrl,
-    nutrition,
-  } = mealData;
-
-  if (!foodName || !nutrition || !nutrition.kcal) {
-    throw new AppError(400, 'Thiếu thông tin món ăn hoặc dinh dưỡng');
-  }
-
-  let validFood = null;
-  if (foodId) {
-    if (!mongoose.isValidObjectId(foodId)) {
-      throw new AppError(400, 'ID món ăn không hợp lệ');
-    }
-    validFood = await Food.findById(foodId).select('_id classId aiClassId name').lean();
-  }
+    items: batchItems,
+  } = mealData ?? {};
 
   let prediction = null;
   if (predictionId) {
@@ -274,47 +297,106 @@ export async function saveMeal(userId, mealData) {
     prediction = await AiPrediction.findOne({ _id: predictionId, userId }).select('_id top3').lean();
   }
 
-  const refAiClass =
-    (typeof predictedClass === 'string' && predictedClass.trim()) ||
-    prediction?.top3?.[0]?.classId ||
-    null;
+  // Hỗ trợ lưu nhiều tô/phần ăn trong cùng 1 bữa (từ Model 1 multi-bowl) hoặc lưu 1 món đơn lẻ (tương thích ngược)
+  const rawList = Array.isArray(batchItems) && batchItems.length > 0 ? batchItems : [mealData];
 
-  const isCorrected = Boolean(
-    prediction &&
-      refAiClass &&
-      validFood &&
-      validFood.classId !== refAiClass &&
-      validFood.aiClassId !== refAiClass
-  );
+  const preparedItems = [];
+  const totals = { kcal: 0, protein: 0, carb: 0, fat: 0, fiber: 0 };
+
+  for (const entry of rawList) {
+    const {
+      foodId,
+      foodName,
+      portionLabel,
+      portionGrams,
+      predictedClass,
+      imageUrl: itemImgUrl,
+      nutrition,
+    } = entry ?? {};
+
+    if (!foodName || !nutrition || Number(nutrition.kcal) <= 0) {
+      throw new AppError(400, 'Thiếu thông tin món ăn hoặc dinh dưỡng');
+    }
+
+    let validFood = null;
+    if (foodId) {
+      if (!mongoose.isValidObjectId(foodId)) {
+        throw new AppError(400, 'ID món ăn không hợp lệ');
+      }
+      validFood = await Food.findById(foodId).select('_id classId aiClassId name').lean();
+    }
+
+    const refAiClass =
+      (typeof predictedClass === 'string' && predictedClass.trim()) ||
+      prediction?.top3?.[0]?.classId ||
+      null;
+
+    const isCorrected = Boolean(
+      prediction &&
+        refAiClass &&
+        validFood &&
+        validFood.classId !== refAiClass &&
+        validFood.aiClassId !== refAiClass
+    );
+
+    const normNut = {
+      kcal: Math.round(Number(nutrition.kcal) || 0),
+      protein: Number((Number(nutrition.protein) || 0).toFixed(1)),
+      carb: Number((Number(nutrition.carb) || 0).toFixed(1)),
+      fat: Number((Number(nutrition.fat) || 0).toFixed(1)),
+      fiber: Number((Number(nutrition.fiber) || 0).toFixed(1)),
+    };
+
+    totals.kcal += normNut.kcal;
+    totals.protein = Number((totals.protein + normNut.protein).toFixed(1));
+    totals.carb = Number((totals.carb + normNut.carb).toFixed(1));
+    totals.fat = Number((totals.fat + normNut.fat).toFixed(1));
+    totals.fiber = Number((totals.fiber + normNut.fiber).toFixed(1));
+
+    preparedItems.push({
+      foodId: validFood?._id || foodId || null,
+      foodName: String(foodName).trim(),
+      imageUrl: itemImgUrl || imageUrl || null,
+      portionLabel: portionLabel || `${portionGrams}g`,
+      portionGrams: Math.max(1, Number(portionGrams) || 500),
+      nutrition: normNut,
+      isCorrected,
+    });
+  }
+
+  // Gộp ghi chú tên các món ăn trực quan (VD: "Phở, Gỏi cuốn" hoặc "Bánh bèo x2")
+  const countByName = new Map();
+  for (const it of preparedItems) {
+    countByName.set(it.foodName, (countByName.get(it.foodName) || 0) + 1);
+  }
+  const noteTitle = Array.from(countByName.entries())
+    .map(([n, c]) => (c > 1 ? `${n} (x${c})` : n))
+    .join(', ');
 
   // 1. Tạo bản ghi Meal
   const meal = await Meal.create({
     userId,
     mealType,
     eatenAt: new Date(),
-    note: foodName,
-    totals: {
-      kcal: nutrition.kcal || 0,
-      protein: nutrition.protein || 0,
-      carb: nutrition.carb || 0,
-      fat: nutrition.fat || 0,
-      fiber: nutrition.fiber || 0,
-    },
+    note: noteTitle,
+    totals,
   });
 
-  // 2. Tạo bản ghi MealItem
-  const mealItem = await MealItem.create({
-    mealId: meal._id,
-    userId,
-    foodId: validFood?._id || foodId || null,
-    foodName,
-    predictionId: prediction?._id || null,
-    imageUrl: imageUrl || null,
-    portionLabel: portionLabel || `${portionGrams}g`,
-    portionGrams: Number(portionGrams) || 500,
-    nutrition,
-    isCorrected,
-  });
+  // 2. Tạo danh sách bản ghi MealItem
+  const createdItems = await MealItem.insertMany(
+    preparedItems.map((it) => ({
+      mealId: meal._id,
+      userId,
+      foodId: it.foodId,
+      foodName: it.foodName,
+      predictionId: prediction?._id || null,
+      imageUrl: it.imageUrl,
+      portionLabel: it.portionLabel,
+      portionGrams: it.portionGrams,
+      nutrition: it.nutrition,
+      isCorrected: it.isCorrected,
+    }))
+  );
 
   // 3. Cập nhật AiPrediction nếu có
   if (prediction) {
@@ -323,7 +405,7 @@ export async function saveMeal(userId, mealData) {
 
   invalidateStatsCache();
 
-  return { meal, mealItem };
+  return { meal, mealItem: createdItems[0], mealItems: createdItems };
 }
 
 export async function createFeedback(userId, payload) {
